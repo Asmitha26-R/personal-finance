@@ -1,0 +1,287 @@
+-- =========================================
+-- Personal Finance Tracker (SQLite)
+-- =========================================
+PRAGMA foreign_keys = ON;
+
+-- 1) Core master tables
+DROP TABLE IF EXISTS users;
+CREATE TABLE users (
+  user_id     INTEGER PRIMARY KEY,
+  full_name   TEXT NOT NULL,
+  email       TEXT UNIQUE
+);
+
+DROP TABLE IF EXISTS accounts;
+CREATE TABLE accounts (
+  account_id   INTEGER PRIMARY KEY,
+  user_id      INTEGER NOT NULL,
+  account_name TEXT NOT NULL,
+  account_type TEXT NOT NULL CHECK(account_type IN ('Cash','Bank','Wallet','Card','Investment','Other')),
+  opening_balance REAL NOT NULL DEFAULT 0.0,
+  current_balance REAL NOT NULL DEFAULT 0.0,
+  FOREIGN KEY (user_id) REFERENCES users(user_id)
+);
+
+DROP TABLE IF EXISTS categories;
+CREATE TABLE categories (
+  category_id INTEGER PRIMARY KEY,
+  user_id     INTEGER NOT NULL,
+  category_name TEXT NOT NULL,
+  category_type TEXT NOT NULL CHECK(category_type IN ('Income','Expense','Transfer')),
+  UNIQUE(user_id, category_name, category_type),
+  FOREIGN KEY (user_id) REFERENCES users(user_id)
+);
+
+-- 2) Transactions (single table model)
+DROP TABLE IF EXISTS transactions;
+CREATE TABLE transactions (
+  txn_id       INTEGER PRIMARY KEY,
+  user_id      INTEGER NOT NULL,
+  account_id   INTEGER NOT NULL,
+  category_id  INTEGER NOT NULL,
+  txn_type     TEXT NOT NULL CHECK(txn_type IN ('Income','Expense','TransferOut','TransferIn')),
+  amount       REAL NOT NULL CHECK(amount >= 0),
+  txn_date     DATE NOT NULL,              -- 'YYYY-MM-DD'
+  note         TEXT,
+  created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id)    REFERENCES users(user_id),
+  FOREIGN KEY (account_id) REFERENCES accounts(account_id),
+  FOREIGN KEY (category_id)REFERENCES categories(category_id)
+);
+
+-- 3) Budgets (optional, monthly)
+DROP TABLE IF EXISTS budgets;
+CREATE TABLE budgets (
+  budget_id     INTEGER PRIMARY KEY,
+  user_id       INTEGER NOT NULL,
+  category_id   INTEGER NOT NULL,          -- Expense categories usually
+  month_yyyymm  TEXT NOT NULL,             -- e.g., '2025-08'
+  amount_limit  REAL NOT NULL CHECK(amount_limit >= 0),
+  UNIQUE(user_id, category_id, month_yyyymm),
+  FOREIGN KEY (user_id)     REFERENCES users(user_id),
+  FOREIGN KEY (category_id) REFERENCES categories(category_id)
+);
+
+-- 4) Indexes
+CREATE INDEX IF NOT EXISTS idx_txn_user_date ON transactions(user_id, txn_date);
+CREATE INDEX IF NOT EXISTS idx_txn_account   ON transactions(account_id);
+CREATE INDEX IF NOT EXISTS idx_txn_category  ON transactions(category_id);
+
+-- 5) Seed data (so views show results immediately)
+INSERT INTO users (full_name, email) VALUES ('Demo User','demo@example.com');
+
+INSERT INTO accounts (user_id, account_name, account_type, opening_balance, current_balance) VALUES
+(1,'HDFC Bank','Bank', 10000, 10000),
+(1,'Cash in Hand','Cash', 2000, 2000);
+
+INSERT INTO categories (user_id, category_name, category_type) VALUES
+(1,'Salary','Income'),
+(1,'Freelance','Income'),
+(1,'Groceries','Expense'),
+(1,'Dining Out','Expense'),
+(1,'Rent','Expense'),
+(1,'Transport','Expense'),
+(1,'Wallet Top-up','Transfer'),
+(1,'Card Payment','Transfer');
+
+-- Example transactions
+INSERT INTO transactions (user_id,account_id,category_id,txn_type,amount,txn_date,note) VALUES
+(1,1,1,'Income',50000,'2025-08-01','Monthly salary'),
+(1,1,2,'Income', 8000,'2025-08-10','Freelance project'),
+(1,1,5,'Expense',15000,'2025-08-03','August rent'),
+(1,1,3,'Expense', 3800,'2025-08-05','Supermarket'),
+(1,2,4,'Expense',  900,'2025-08-06','Snacks & tea'),
+(1,1,6,'Expense', 1200,'2025-08-08','Metro pass'),
+-- Transfer: move 2000 from Bank -> Cash (record both directions for clarity)
+(1,1,7,'TransferOut',2000,'2025-08-04','To cash'),
+(1,2,7,'TransferIn', 2000,'2025-08-04','From bank');
+
+-- 6) TRIGGERS to maintain account running balances automatically
+DROP TRIGGER IF EXISTS trg_txn_after_insert;
+CREATE TRIGGER trg_txn_after_insert
+AFTER INSERT ON transactions
+FOR EACH ROW
+BEGIN
+  -- Income increases balance
+  UPDATE accounts SET current_balance = current_balance + NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'Income';
+
+  -- Expense decreases balance
+  UPDATE accounts SET current_balance = current_balance - NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'Expense';
+
+  -- TransferOut decreases, TransferIn increases
+  UPDATE accounts SET current_balance = current_balance - NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'TransferOut';
+
+  UPDATE accounts SET current_balance = current_balance + NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'TransferIn';
+END;
+
+DROP TRIGGER IF EXISTS trg_txn_after_delete;
+CREATE TRIGGER trg_txn_after_delete
+AFTER DELETE ON transactions
+FOR EACH ROW
+BEGIN
+  -- Reverse balance effect if a txn is deleted
+  UPDATE accounts SET current_balance = current_balance - OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'Income';
+  UPDATE accounts SET current_balance = current_balance + OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'Expense';
+  UPDATE accounts SET current_balance = current_balance + OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'TransferOut';
+  UPDATE accounts SET current_balance = current_balance - OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'TransferIn';
+END;
+
+DROP TRIGGER IF EXISTS trg_txn_after_update;
+CREATE TRIGGER trg_txn_after_update
+AFTER UPDATE ON transactions
+FOR EACH ROW
+BEGIN
+  -- Remove OLD effect
+  UPDATE accounts SET current_balance = current_balance - OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'Income';
+  UPDATE accounts SET current_balance = current_balance + OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'Expense';
+  UPDATE accounts SET current_balance = current_balance + OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'TransferOut';
+  UPDATE accounts SET current_balance = current_balance - OLD.amount
+    WHERE account_id = OLD.account_id AND OLD.txn_type = 'TransferIn';
+
+  -- Apply NEW effect
+  UPDATE accounts SET current_balance = current_balance + NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'Income';
+  UPDATE accounts SET current_balance = current_balance - NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'Expense';
+  UPDATE accounts SET current_balance = current_balance - NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'TransferOut';
+  UPDATE accounts SET current_balance = current_balance + NEW.amount
+    WHERE account_id = NEW.account_id AND NEW.txn_type = 'TransferIn';
+END;
+
+-- 7) Useful VIEWS & REPORT QUERIES
+
+-- A) Transaction ledger with category/account names
+DROP VIEW IF EXISTS v_txn_ledger;
+CREATE VIEW v_txn_ledger AS
+SELECT
+  t.txn_id, t.txn_date, t.txn_type, t.amount, t.note,
+  a.account_name, a.account_type,
+  c.category_name, c.category_type
+FROM transactions t
+JOIN accounts a   ON a.account_id = t.account_id
+JOIN categories c ON c.category_id = t.category_id
+ORDER BY t.txn_date, t.txn_id;
+
+-- B) Month key helper
+DROP VIEW IF EXISTS v_txn_with_month;
+CREATE VIEW v_txn_with_month AS
+SELECT
+  user_id,
+  DATE(substr(txn_date,1,7) || '-01') AS month_start,  -- 'YYYY-MM-01'
+  txn_type, amount, category_id, account_id, txn_date
+FROM transactions;
+
+-- C) Monthly summary (Income, Expense, Net, Savings Rate)
+DROP VIEW IF EXISTS v_monthly_summary;
+CREATE VIEW v_monthly_summary AS
+WITH agg AS (
+  SELECT
+    user_id,
+    month_start,
+    SUM(CASE WHEN txn_type = 'Income'  THEN amount ELSE 0 END) AS total_income,
+    SUM(CASE WHEN txn_type = 'Expense' THEN amount ELSE 0 END) AS total_expense
+  FROM v_txn_with_month
+  GROUP BY user_id, month_start
+)
+SELECT
+  user_id,
+  month_start,
+  total_income,
+  total_expense,
+  ROUND(total_income - total_expense, 2) AS net_savings,
+  ROUND(CASE WHEN total_income = 0 THEN 0.0
+             ELSE (total_income - total_expense) * 1.0 / total_income END, 4) AS savings_rate
+FROM agg
+ORDER BY month_start;
+
+-- D) Category-wise spending per month (Expense only)
+DROP VIEW IF EXISTS v_category_spend_month;
+CREATE VIEW v_category_spend_month AS
+SELECT
+  t.user_id,
+  DATE(substr(t.txn_date,1,7) || '-01') AS month_start,
+  c.category_name,
+  SUM(CASE WHEN t.txn_type = 'Expense' THEN t.amount ELSE 0 END) AS spend_amount
+FROM transactions t
+JOIN categories c ON c.category_id = t.category_id
+GROUP BY t.user_id, month_start, c.category_name
+HAVING spend_amount > 0
+ORDER BY month_start, spend_amount DESC;
+
+-- E) Balance timeline per account (cumulative sum)
+DROP VIEW IF EXISTS v_account_balance_timeline;
+CREATE VIEW v_account_balance_timeline AS
+WITH signed AS (
+  SELECT
+    account_id,
+    txn_date,
+    CASE
+      WHEN txn_type IN ('Income','TransferIn')  THEN +amount
+      WHEN txn_type IN ('Expense','TransferOut') THEN -amount
+      ELSE 0
+    END AS delta
+  FROM transactions
+),
+series AS (
+  SELECT
+    account_id,
+    txn_date,
+    delta,
+    SUM(delta) OVER (PARTITION BY account_id ORDER BY txn_date
+                     ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_delta
+  FROM signed
+)
+SELECT
+  a.account_id,
+  a.account_name,
+  s.txn_date,
+  ROUND(a.opening_balance + running_delta, 2) AS balance_on_date
+FROM accounts a
+JOIN series s ON s.account_id = a.account_id
+ORDER BY a.account_id, s.txn_date;
+
+-- F) Budget vs Actual (expense categories only)
+DROP VIEW IF EXISTS v_budget_vs_actual;
+CREATE VIEW v_budget_vs_actual AS
+WITH actual AS (
+  SELECT
+    t.user_id,
+    t.category_id,
+    DATE(substr(t.txn_date,1,7) || '-01') AS month_start,
+    SUM(CASE WHEN t.txn_type = 'Expense' THEN t.amount ELSE 0 END) AS actual_spend
+  FROM transactions t
+  GROUP BY t.user_id, t.category_id, month_start
+)
+SELECT
+  b.user_id,
+  b.month_yyyymm AS month_label,
+  c.category_name,
+  b.amount_limit AS budget_limit,
+  IFNULL(a.actual_spend,0) AS actual_spend,
+  ROUND(IFNULL(a.actual_spend,0) - b.amount_limit, 2) AS variance
+FROM budgets b
+JOIN categories c ON c.category_id = b.category_id
+LEFT JOIN actual a
+  ON a.user_id = b.user_id
+ AND a.category_id = b.category_id
+ AND a.month_start = DATE(b.month_yyyymm || '-01')
+ORDER BY month_label, category_name;
+
+-- G) Example monthly snapshot for the current seed data
+-- (Run directly)
+SELECT * FROM v_monthly_summary;
+SELECT * FROM v_category_spend_month;
+SELECT * FROM v_txn_ledger;
+SELECT * FROM v_account_balance_timeline;
